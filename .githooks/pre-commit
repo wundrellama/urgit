@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Refuse a commit that adds a symlink, a dependency folder, a pier, a large
+# file, a key file, or a line that has the form of a secret.
+#
+# Enable the hook one time in each clone:
+#
+#     git config core.hooksPath .githooks
+#
+# Usage:
+#   .githooks/pre-commit                  check the staged changes (git runs this)
+#   .githooks/pre-commit --commit <rev>   check one commit against its first parent
+#   .githooks/pre-commit --self-test      prove that each check refuses its case
+#
+# The checks:
+#   symlink  a path that becomes a symbolic link
+#   deps     a new file in node_modules, bower_components, .pnpm-store, .venv,
+#            venv, site-packages or __pycache__
+#   pier     a new file in a .urb folder, which is the inside of an Urbit pier
+#   size     a binary file that grows past 1 MiB, or a text file past 5 MiB
+#   name     a new .env file, key file or certificate store
+#   secret   an added line that holds a private key header, a cloud or API
+#            token, or four Urbit name groups with no sig. A +code has that
+#            form, and so does the name of a moon.
+#
+# A refusal names the path and the check. To permit one check for one commit:
+#
+#     PRECOMMIT_ALLOW="size" git commit ...
+#
+# Ask the owner of the repository before you permit a check.
+set -uo pipefail
+
+MAX_BYTES=1048576
+MAX_TEXT_BYTES=5242880
+ALLOW=" ${PRECOMMIT_ALLOW:-} "
+
+# The syllables of an Urbit name, from +po in sys/hoon.hoon. Each group of a
+# name is one prefix syllable and one suffix syllable.
+PREFIXES=dozmarbinwansamlitsighidfidlissogdirwacsabwissibrigsoldopmodfoglidhopdardorlorhodfolrintogsilmirholpaslacrovlivdalsatlibtabhanticpidtorbolfosdotlosdilforpilramtirwintadbicdifrocwidbisdasmidloprilnardapmolsanlocnovsitnidtipsicropwitnatpanminritpodmottamtolsavposnapnopsomfinfonbanmorworsipronnorbotwicsocwatdolmagpicdavbidbaltimtasmalligsivtagpadsaldivdactansidfabtarmonranniswolmispallasdismaprabtobrollatlonnodnavfignomnibpagsopralbilhaddocridmocpacravripfaltodtiltinhapmicfanpattaclabmogsimsonpinlomrictapfirhasbosbatpochactidhavsaplindibhosdabbitbarracparloddosbortochilmactomdigfilfasmithobharmighinradmashalraglagfadtopmophabnilnosmilfopfamdatnoldinhatnacrisfotribhocnimlarfitwalrapsarnalmoslandondanladdovrivbacpollaptalpitnambonrostonfodponsovnocsorlavmatmipfip
+SUFFIXES=zodnecbudwessevpersutletfulpensytdurwepserwylsunrypsyxdyrnuphebpeglupdepdysputlughecryttyvsydnexlunmeplutseppesdelsulpedtemledtulmetwenbynhexfebpyldulhetmevruttylwydtepbesdexsefwycburderneppurrysrebdennutsubpetrulsynregtydsupsemwynrecmegnetsecmulnymtevwebsummutnyxrextebfushepbenmuswyxsymselrucdecwexsyrwetdylmynmesdetbetbeltuxtugmyrpelsyptermebsetdutdegtexsurfeltudnuxruxrenwytnubmedlytdusnebrumtynseglyxpunresredfunrevrefmectedrusbexlebduxrynnumpyxrygryxfeptyrtustyclegnemfermertenlusnussyltecmexpubrymtucfyllepdebbermughuttunbylsudpemdevlurdefbusbeprunmelpexdytbyttyplevmylwedducfurfexnulluclennerlexrupnedlecrydlydfenwelnydhusrelrudneshesfetdesretdunlernyrsebhulrylludremlysfynwerrycsugnysnyllyndyndemluxfedsedbecmunlyrtesmudnytbyrsenwegfyrmurtelreptegpecnelnevfes
+
+# The +code of the fake galaxy ~zod. It is the same on every machine.
+PUBLIC_CODES=" lidlut-tabwed-pillex-ridrup "
+
+DEPS_RE='(^|/)(node_modules|bower_components|\.pnpm-store|\.venv|venv|site-packages|__pycache__)/'
+PIER_RE='(^|/)\.urb/'
+TOKEN_RE='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+TOKEN_RE+='|(^|[^A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9]|$)'
+TOKEN_RE+='|(^|[^A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,}'
+TOKEN_RE+='|(^|[^A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,}'
+TOKEN_RE+='|(^|[^A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}'
+TOKEN_RE+='|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{32,}'
+CODE_RE='(^|[^~a-z0-9-])[a-z]{6}(-[a-z]{6}){3}($|[^a-z0-9-])'
+
+usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; }
+
+in_table() {  # <table> <syllable>
+  local i
+  for ((i = 0; i < ${#1}; i += 3)); do
+    [ "${1:i:3}" = "$2" ] && return 0
+  done
+  return 1
+}
+
+is_urbit_name() {  # <aaaaaa-bbbbbb-cccccc-dddddd>
+  local group
+  for group in ${1//-/ }; do
+    in_table "$PREFIXES" "${group:0:3}" || return 1
+    in_table "$SUFFIXES" "${group:3:3}" || return 1
+  done
+  return 0
+}
+
+# The user's git settings can change the form of a diff (diff.mnemonicPrefix,
+# diff.noprefix, an external diff, color), so each option is given here.
+DIFF_OPTS=(--no-ext-diff --no-color --no-textconv -M --src-prefix=a/ --dst-prefix=b/)
+
+REFUSED=0
+report() {  # <check> <path> <reason>
+  if [[ "$ALLOW" == *" $1 "* ]]; then
+    echo "pre-commit: permitted ($1): $2: $3" >&2
+  else
+    echo "pre-commit: REFUSED ($1): $2: $3" >&2
+    REFUSED=1
+  fi
+}
+
+is_binary() {  # <path>: git counts no lines for a binary file
+  local stat
+  stat="$(git -c core.quotepath=off diff "${DIFF_OPTS[@]}" --numstat "${DIFF_REVS[@]}" -- "$1")"
+  [[ "$stat" == -$'\t'-$'\t'* ]]
+}
+
+git_diff() { git -c core.quotepath=off diff "${DIFF_OPTS[@]}" "$@" "${DIFF_REVS[@]}"; }
+
+check_paths() {
+  local meta path old_mode new_mode old_sha new_sha status size old_size base new limit kind
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || break
+    read -r old_mode new_mode old_sha new_sha status <<<"${meta#:}"
+    case "$status" in R* | C*) IFS= read -r -d '' path || break ;; esac
+    case "$status" in D*) continue ;; esac
+    new=no
+    case "$status" in A* | R* | C*) new=yes ;; esac
+
+    if [ "$new_mode" = 120000 ] && [ "$old_mode" != 120000 ]; then
+      report symlink "$path" "a symbolic link"
+      continue
+    fi
+    [ "$new_mode" = 160000 ] && continue
+
+    if [ "$new" = yes ]; then
+      [[ "$path" =~ $DEPS_RE ]] && report deps "$path" "a file in a dependency folder"
+      [[ "$path" =~ $PIER_RE ]] && report pier "$path" "a file from inside a pier"
+      base="${path##*/}"
+      case "$base" in
+        .env.example | .env.sample | .env.template | .env.dist) ;;
+        .env | .env.* | *.pem | *.p12 | *.pfx | *.key | .netrc | id_rsa | id_dsa | id_ecdsa | id_ed25519)
+          report name "$path" "a file that usually holds a secret" ;;
+      esac
+    fi
+
+    size="$(git cat-file -s "$new_sha" 2>/dev/null || echo 0)"
+    [ "$size" -gt "$MAX_BYTES" ] || continue
+    limit="$MAX_TEXT_BYTES" kind=text
+    if is_binary "$path"; then
+      limit="$MAX_BYTES" kind=binary
+    fi
+    [ "$size" -gt "$limit" ] || continue
+    old_size=0
+    [ "$new" = no ] && old_size="$(git cat-file -s "$old_sha" 2>/dev/null || echo 0)"
+    [ "$old_size" -gt "$limit" ] \
+      || report size "$path" "$size bytes, and the limit for a $kind file is $limit"
+  done < <(git_diff --raw -z --no-abbrev)
+}
+
+check_lines() {
+  local added hits file candidate seen=" "
+  added="$(git_diff -U0 --diff-filter=ACMR | awk '
+    /^diff --git / { header = 1; next }
+    header && /^\+\+\+ / { file = substr($0, 5); sub(/^b\//, "", file); next }
+    /^@@ / { header = 0; next }
+    !header && /^\+/ { print file "\t" substr($0, 2) }')"
+  [ -n "$added" ] || return 0
+
+  hits="$(grep -E -- "$TOKEN_RE" <<<"$added" | cut -f1 | sort -u)"
+  while IFS= read -r file; do
+    [ -n "$file" ] && report secret "$file" "a line with a private key header or a token"
+  done <<<"$hits"
+
+  hits="$(grep -E -- "$CODE_RE" <<<"$added")"
+  while IFS=$'\t' read -r file candidate; do
+    [ -n "$file" ] || continue
+    while read -r candidate; do
+      candidate="$(tr -cd 'a-z-' <<<"$candidate")"
+      [[ "$PUBLIC_CODES" == *" $candidate "* ]] && continue
+      [[ "$seen" == *" $file "* ]] && continue
+      is_urbit_name "$candidate" || continue
+      seen+="$file "
+      report secret "$file" "four Urbit name groups with no sig (${candidate:0:6}-...), the form of a +code"
+    done < <(grep -oE -- "$CODE_RE" <<<"$candidate")
+  done <<<"$hits"
+}
+
+self_test() {
+  local hook dir rc out bad=0 count=0 key code big
+  hook="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  dir="$(mktemp -d)" || exit 2
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$dir'" EXIT
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  cd "$dir" || exit 2
+  git init -q . && git config user.name self-test && git config user.email self-test@example.invalid
+  git config commit.gpgsign false
+  git config core.hooksPath "$hook"
+
+  expect() {  # <refused|passed> <check:path or -> <label> [allow]
+    count=$((count + 1))
+    out="$(PRECOMMIT_ALLOW="${4:-}" git commit -q -m "$3" 2>&1)"
+    rc=$?
+    case "$1" in
+      refused)
+        if [ "$rc" = 0 ] || ! grep -qF "REFUSED (${2%%:*}): ${2#*:}: " <<<"$out"; then
+          echo "self-test: FAIL - $3: no refusal of ${2#*:} by the ${2%%:*} check" >&2
+          bad=1
+        fi ;;
+      passed)
+        if [ "$rc" != 0 ]; then
+          echo "self-test: FAIL - $3: refused: $out" >&2
+          bad=1
+        fi ;;
+    esac
+    git reset -q --hard
+    git clean -q -fdx
+  }
+
+  key="AKIA""QQQQQQQQQQQQQQQQ"
+  code="${PREFIXES:0:3}${SUFFIXES:0:3}"
+  code="$code-$code-$code-$code"
+
+  echo text >plain.txt && git add plain.txt
+  expect passed - "a plain file"
+
+  ln -s plain.txt link && git add link
+  expect refused symlink:link "a new symlink"
+  ln -s plain.txt link && git add link
+  expect passed - "a new symlink that the caller permits" symlink
+
+  mkdir -p web/node_modules/pkg && echo 1 >web/node_modules/pkg/index.js && git add -f web
+  expect refused deps:web/node_modules/pkg/index.js "a file in node_modules"
+
+  mkdir -p ships/zod/.urb && echo 1 >ships/zod/.urb/data && git add -f ships
+  expect refused pier:ships/zod/.urb/data "a file in .urb"
+
+  head -c 1048577 /dev/zero >big.bin && git add big.bin
+  expect refused size:big.bin "a binary file one byte past the limit"
+  head -c 1048577 /dev/zero >big.bin && git add big.bin
+  expect passed - "a large file that the caller permits" size
+  big="$(git rev-parse HEAD)"
+  echo more >>big.bin && git add big.bin
+  expect passed - "a change to a file that was large before"
+  head -c 1048576 /dev/zero >edge.bin && git add edge.bin
+  expect passed - "a binary file of exactly the limit"
+  head -c 1048577 < <(yes line) >record.md && git add record.md
+  expect passed - "a text file past the binary limit"
+  head -c 5242881 < <(yes line) >dump.csv && git add dump.csv
+  expect refused size:dump.csv "a text file one byte past the text limit"
+  head -c 5242880 < <(yes line) >dump.csv && git add dump.csv
+  expect passed - "a text file of exactly the text limit"
+
+  echo A=1 >.env && git add -f .env
+  expect refused name:.env "a .env file"
+  echo A= >.env.example && git add -f .env.example
+  expect passed - "a .env.example file"
+  echo x >ship.key && git add -f ship.key
+  expect refused name:ship.key "a key file"
+
+  printf '%s\n' "-----BEGIN RSA PRIVATE"" KEY-----" >notes.txt && git add notes.txt
+  expect refused secret:notes.txt "a private key header"
+  echo "aws = $key" >notes.txt && git add notes.txt
+  expect refused secret:notes.txt "a cloud access key"
+  echo "token: ghp_""$(printf 'a%.0s' {1..36})" >notes.txt && git add notes.txt
+  expect refused secret:notes.txt "a hosting token"
+  printf '++  key  %s\n' "'$key'" >arm.hoon && git add arm.hoon
+  expect refused secret:arm.hoon "a token on a line that starts with two plus signs"
+  echo "code: $code" >notes.txt && git add notes.txt
+  expect refused secret:notes.txt "four name groups with no sig"
+  echo "ship: ~$code" >notes.txt && git add notes.txt
+  expect passed - "the same groups with a sig"
+  echo "decode-import-custom-values" >notes.txt && git add notes.txt
+  expect passed - "four words that are not Urbit syllables"
+  echo "code: lidlut-tabwed-pillex-ridrup" >notes.txt && git add notes.txt
+  expect passed - "the +code of the fake ~zod"
+
+  count=$((count + 1))
+  out="$("$hook/pre-commit" --commit "$big" 2>&1)"
+  rc=$?
+  if [ "$rc" = 0 ] || ! grep -qF "REFUSED (size): big.bin: " <<<"$out"; then
+    echo "self-test: FAIL - --commit did not refuse the permitted large file: $out" >&2
+    bad=1
+  fi
+
+  if [ "$bad" = 0 ]; then
+    echo "self-test: PASS - $count cases gave the expected answer"
+  else
+    echo "self-test: FAIL" >&2
+  fi
+  return "$bad"
+}
+
+case "${1:-}" in
+  "")
+    DIFF_REVS=(--cached)
+    WHAT="the staged changes" ;;
+  --commit)
+    REV="$(git rev-parse -q --verify "${2:-}^{commit}")" || { usage; exit 2; }
+    PARENT="$(git rev-parse -q --verify "$REV^" || git hash-object -t tree /dev/null)"
+    DIFF_REVS=("$PARENT" "$REV")
+    WHAT="commit ${REV:0:10}" ;;
+  --self-test)
+    self_test
+    exit ;;
+  *)
+    usage
+    exit 2 ;;
+esac
+
+check_paths
+check_lines
+if [ "$REFUSED" != 0 ]; then
+  echo "pre-commit: $WHAT did not pass. Read .githooks/pre-commit for the checks." >&2
+  exit 1
+fi
+exit 0
